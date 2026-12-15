@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Triplet Bot</string>
+    <string name="accessibility_description">Performs taps for the puzzle bot and detects when an ad or another app takes the screen so the bot can pause itself.</string>
+</resources>
