@@ -566,4 +566,65 @@ class FloatingBotService : Service() {
             val trayCount = st.tray.count { it > 0 }
             if (trayCount >= BoardParser.SLOTS) {
                 pauseFromLoop("Tray full - game over?")
-          
+                return
+            }
+
+            val gridCounts = IntArray(GameSolver.MAXV)
+            for (row in st.grid) for (v in row) if (v in 1 until GameSolver.MAXV) gridCounts[v]++
+            val plan = solver.solve(st.tray.filter { it > 0 }.toIntArray(), gridCounts, target)
+            if (plan == null) {
+                idle++
+                if (idle >= 8) {
+                    pauseFromLoop("No moves found - paused")
+                    return
+                }
+                delay(LOOP_DELAY_MS)
+                continue
+            }
+            idle = 0
+
+            val cells = ArrayList<Pair<Int, Int>>()
+            loop@ for (r in 0 until BoardParser.N) {
+                for (col in 0 until BoardParser.N) {
+                    if (st.grid[r][col] == plan.value) {
+                        cells.add(Pair(r, col))
+                        if (cells.size >= plan.count) break@loop
+                    }
+                }
+            }
+
+            for ((i, cell) in cells.withIndex()) {
+                if (!running || !svc.tapsEnabled) return
+                // Layer 2 again before EVERY tap.
+                val f = grabFrame()
+                if (f == null || !parser.quickCheck(f, c, ref)) {
+                    pauseFromLoop("Board hidden before tap - paused")
+                    return
+                }
+                val (x, y) = gridPoint(c, cell.first, cell.second)
+                val wr = widgetRect
+                if (wr.contains(x.toInt(), y.toInt())) {
+                    pauseFromLoop("Widget covers the grid - move it")
+                    return
+                }
+                val ok = svc.tap(x, y, TAP_MS)
+                if (!ok) {
+                    tapFails++
+                    if (!running || !svc.tapsEnabled) return
+                    if (tapFails >= 3) {
+                        pauseFromLoop("Taps are failing - paused")
+                        return
+                    }
+                    break
+                }
+                tapFails = 0
+                if (i < cells.size - 1) delay(BATCH_GAP_MS)
+            }
+            lastSig = "" // force a fresh stable read after tapping
+
+            val spent = SystemClock.elapsedRealtime() - t0
+            delay((LOOP_DELAY_MS + 40 - spent).coerceAtLeast(60L))
+            setStatus("Target $target · ${plan.note}")
+        }
+    }
+}
