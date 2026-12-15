@@ -318,17 +318,11 @@ class BoardParser(
 }
 
 /**
- * Lookahead solver. Only tile VALUES matter, so the search is tiny:
- * state = counts per value in the tray and on the grid.
- *
- *  Rules 1+2: if the tray holds a pair and the grid has the third tile, take the
- *             merge whose cascade clears the most slots (ties broken by lookahead).
- *  Otherwise: depth-limited search (6 plies) that
- *             - simulates merges and chain reactions,
- *             - rejects moves leaving >= 5 occupied slots unless the next tap is a
- *               guaranteed merge (Rule 4),
- *             - prefers smaller numbers on ties,
- *             - returns the leading run of identical taps (up to 3) as a batch (Rule 3).
+ * Pro Lookahead & Fast-Batch Solver:
+ * - 9-ply search to spot multi-step chain merges (e.g., 5 -> 6 -> 7 -> 8).
+ * - Blocks dead picks where total reachable supply (tray + grid + lower cascade) < 3.
+ * - Penalizes tray fragmentation (too many distinct unmerged tile types) and leftover singles.
+ * - Batches up to 6 identical moves in a row for 2x faster continuous pickup.
  */
 class GameSolver(private val slots: Int = 6) {
 
@@ -336,13 +330,13 @@ class GameSolver(private val slots: Int = 6) {
 
     companion object {
         const val MAXV = 32
-        private const val DEPTH = 6
-        private const val NODE_LIMIT = 60_000
-        private const val BIG = 1_000_000
+        private const val DEPTH = 9
+        private const val NODE_LIMIT = 90_000
+        private const val BIG = 2_000_000
     }
 
-    private class St(val tray: IntArray, val grid: IntArray, var size: Int) {
-        fun copy() = St(tray.copyOf(), grid.copyOf(), size)
+    private class St(val tray: IntArray, val grid: IntArray, var size: Int, var merges: Int) {
+        fun copy() = St(tray.copyOf(), grid.copyOf(), size, merges)
     }
 
     private var nodes = 0
@@ -358,6 +352,7 @@ class GameSolver(private val slots: Int = 6) {
         while (s.tray[cur] >= 3) {
             s.tray[cur] -= 3
             s.size -= 3
+            s.merges++
             val nxt = cur + 1
             if (nxt >= MAXV) return 1
             s.tray[nxt]++
@@ -373,18 +368,49 @@ class GameSolver(private val slots: Int = 6) {
         return false
     }
 
-    private fun evaluate(s: St): Int {
-        var score = -s.size * 14
-        var prevSupply = 0
-        for (v in 1 until MAXV) {
-            val supply = s.grid[v] + if (v > 1) (s.tray[v - 1] + prevSupply) / 3 else 0
-            prevSupply = supply
-            val c = s.tray[v]
-            if (c in 1..2) {
-                val need = 3 - c
-                score += if (supply >= need) (if (c == 2) 12 else 4) else -35
-            }
+    /** True if value v can ever reach 3 copies using tray + grid + lower cascades. */
+    private fun canComplete(s: St, v: Int): Boolean {
+        var carry = 0
+        for (i in 1..v) {
+            val total = s.tray[i] + s.grid[i] + carry
+            if (i == v) return total >= 3
+            carry = total / 3
         }
+        return false
+    }
+
+    private fun evaluate(s: St): Int {
+        var score = s.merges * 45 - s.size * 26
+
+        var prevSupply = 0
+        var distinctInTray = 0
+        var highestTile = 0
+        var gridTotal = 0
+
+        for (v in 1 until MAXV) {
+            val g = s.grid[v]
+            val t = s.tray[v]
+            gridTotal += g
+            if (g > 0 || t > 0) highestTile = v
+
+            val supply = g + if (v > 1) (s.tray[v - 1] + prevSupply) / 3 else 0
+            prevSupply = supply
+
+            if (t in 1..2) {
+                distinctInTray++
+                val need = 3 - t
+                if (supply >= need) {
+                    score += if (t == 2) 16 else -6
+                } else {
+                    score -= 120
+                }
+            }
+
+            if (g >= 3) score += (g / 3) * 8
+        }
+
+        if (distinctInTray >= 3) score -= (distinctInTray - 2) * 35
+        score += highestTile * 18 - gridTotal * 2
         return score
     }
 
@@ -399,8 +425,11 @@ class GameSolver(private val slots: Int = 6) {
         val ch = arrayOfNulls<St>(MAXV)
         var cnt = 0
         var anyAllowed = false
+
         for (v in 1 until MAXV) {
             if (s.grid[v] <= 0) continue
+            if (s.tray[v] == 0 && !canComplete(s, v)) continue
+
             val c = s.copy()
             val r = apply(c, v, target)
             vs[cnt] = v
@@ -410,6 +439,20 @@ class GameSolver(private val slots: Int = 6) {
             if (ok[cnt]) anyAllowed = true
             cnt++
         }
+
+        if (cnt == 0) {
+            for (v in 1 until MAXV) {
+                if (s.grid[v] <= 0) continue
+                val c = s.copy()
+                val r = apply(c, v, target)
+                vs[cnt] = v
+                rs[cnt] = r
+                ch[cnt] = c
+                ok[cnt] = r >= 0
+                if (ok[cnt]) anyAllowed = true
+                cnt++
+            }
+        }
         if (cnt == 0) return evaluate(s)
 
         var best = Int.MIN_VALUE
@@ -418,10 +461,10 @@ class GameSolver(private val slots: Int = 6) {
             val sc: Int
             if (rs[i] == 1) {
                 pvLen[ply + 1] = 0
-                sc = BIG + depth
+                sc = BIG + depth * 100
             } else if (rs[i] == -1) {
                 pvLen[ply + 1] = 0
-                sc = -BIG - depth
+                sc = -BIG - depth * 100
             } else {
                 sc = dfs(ch[i]!!, depth - 1, ply + 1, target)
             }
@@ -448,9 +491,8 @@ class GameSolver(private val slots: Int = 6) {
         }
         val grid = IntArray(MAXV)
         for (v in 1 until MAXV) grid[v] = if (v < gridCounts.size) gridCounts[v] else 0
-        val s = St(tray, grid, size)
+        val s = St(tray, grid, size, 0)
 
-        // Rules 1 + 2: instant merges ranked by how many slots the cascade frees.
         var bestV = -1
         var bestKey = Long.MIN_VALUE
         for (v in 1 until MAXV) {
@@ -461,22 +503,22 @@ class GameSolver(private val slots: Int = 6) {
             val freed = (s.size + 1) - c.size
             nodes = 0
             val look = if (r == -1) -BIG else dfs(c, DEPTH - 1, 0, target)
-            val key = freed * 100_000L + look
+            val key = freed * 250_000L + look
             if (key > bestKey) {
                 bestKey = key
                 bestV = v
             }
         }
-        if (bestV > 0) return Plan(bestV, 1, "Instant merge / cascade")
+        if (bestV > 0) return Plan(bestV, 1, "Instant chain merge")
 
         nodes = 0
         val sc = dfs(s, DEPTH, 0, target)
         if (pvLen[0] == 0) return null
         val first = pv[0][0]
         var k = 1
-        while (k < pvLen[0] && k < 3 && pv[0][k] == first) k++
+        while (k < pvLen[0] && k < 6 && pv[0][k] == first) k++
         k = minOf(k, s.grid[first])
         if (k < 1) return null
-        return Plan(first, k, "Lookahead score $sc")
+        return Plan(first, k, "Pro Lookahead ($sc)")
     }
 }
