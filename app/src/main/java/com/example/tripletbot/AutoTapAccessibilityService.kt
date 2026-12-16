@@ -2,16 +2,18 @@ package com.example.tripletbot
 
 import android.accessibilityservice.AccessibilityService
 import android.accessibilityservice.GestureDescription
+import android.content.Intent
 import android.graphics.Path
 import android.view.accessibility.AccessibilityEvent
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlin.coroutines.resume
 
 /**
- * Performs taps with dispatchGesture and watches window changes.
- * Layer 1 of the anti-ad guard lives in onAccessibilityEvent: if the foreground
- * package/activity changes while armed, taps are disabled instantly and the
- * bot service is told to pause.
+ * Performs taps with dispatchGesture, watches window changes, and provides the
+ * BACK / relaunch actions used by the foreground watchdog.
+ *
+ * The window guard now only REPORTS (onAdDetected); it no longer disables taps.
+ * The bot's own loop decides what to do (close the ad, press BACK, relaunch the game).
  */
 class AutoTapAccessibilityService : AccessibilityService() {
 
@@ -19,7 +21,7 @@ class AutoTapAccessibilityService : AccessibilityService() {
         @Volatile
         var instance: AutoTapAccessibilityService? = null
 
-        /** Called (on the accessibility thread) when the guard trips. */
+        /** Called (on the accessibility thread) when the window / package changes while armed. */
         @Volatile
         var onAdDetected: ((String) -> Unit)? = null
 
@@ -30,7 +32,7 @@ class AutoTapAccessibilityService : AccessibilityService() {
         )
     }
 
-    /** Master switch checked before every single tap. */
+    /** Master switch checked before every single tap. True while the bot is running. */
     @Volatile
     var tapsEnabled = false
 
@@ -49,6 +51,10 @@ class AutoTapAccessibilityService : AccessibilityService() {
 
     @Volatile
     private var gameActivity: String? = null
+
+    /** Activity class of the game recorded when the bot was armed (may be null). */
+    val armedActivity: String?
+        get() = gameActivity
 
     override fun onServiceConnected() {
         super.onServiceConnected()
@@ -96,20 +102,48 @@ class AutoTapAccessibilityService : AccessibilityService() {
                 "New activity -> $cls"
             else -> null
         }
-        if (reason != null) trip(reason)
+        if (reason != null) onAdDetected?.invoke(reason)
     }
 
-    private fun trip(reason: String) {
-        tapsEnabled = false
-        armed = false
-        onAdDetected?.invoke(reason)
+    /** GLOBAL_ACTION_BACK (closes Play Store / browser / some ads). */
+    fun pressBack(): Boolean = performGlobalAction(GLOBAL_ACTION_BACK)
+
+    /**
+     * Brings the game back to the front. Tries the recorded activity first (needs no
+     * package-visibility permission), then the package's launcher intent.
+     */
+    fun relaunchGame(pkg: String, activity: String?): Boolean {
+        val intents = ArrayList<Intent>()
+        if (!activity.isNullOrEmpty()) {
+            intents.add(
+                Intent(Intent.ACTION_MAIN)
+                    .setClassName(pkg, activity)
+                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_RESET_TASK_IF_NEEDED)
+            )
+        }
+        try {
+            packageManager.getLaunchIntentForPackage(pkg)?.let {
+                intents.add(it.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+            }
+        } catch (e: Exception) {
+            // package visibility may hide it; the explicit component above is the main path
+        }
+        for (i in intents) {
+            try {
+                startActivity(i)
+                return true
+            } catch (e: Exception) {
+                // try the next one
+            }
+        }
+        return false
     }
 
     /**
      * Dispatches a single short tap. Returns true only if the gesture completed.
      * Returns false immediately when taps are disabled.
      */
-    suspend fun tap(x: Float, y: Float, durationMs: Long = 25L): Boolean {
+    suspend fun tap(x: Float, y: Float, durationMs: Long = 20L): Boolean {
         if (!tapsEnabled) return false
         return suspendCancellableCoroutine { cont ->
             val path = Path().apply { moveTo(x, y) }
@@ -135,10 +169,10 @@ class AutoTapAccessibilityService : AccessibilityService() {
     }
 
     override fun onInterrupt() {
-        disarm()
+        // Intentionally empty: the bot is stopped only by the user's PAUSE button.
     }
 
-    override fun onUnbind(intent: android.content.Intent?): Boolean {
+    override fun onUnbind(intent: Intent?): Boolean {
         disarm()
         if (instance === this) instance = null
         return super.onUnbind(intent)
