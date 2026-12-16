@@ -451,27 +451,21 @@ class BoardParser(
 }
 
 /**
- * Deep beam-search solver (up to 14 plies, ~25 ms budget per call).
+ * Self-learning solver: deep beam search + Monte Carlo survival simulation.
  *
- * State = tile counts per value in the tray and on the grid (positions do not matter).
- * Each ply expands every legal move, simulates merges and chain reactions, removes
- * duplicate states, scores them and keeps the best BEAM states.
+ * What it knows about the game (learned from the board, not hard-coded):
+ *  - After a tap the tile is replaced by a new random tile. The solver measures this by
+ *    comparing the board before and after its own taps, and learns (a) how often a tile
+ *    is replaced and (b) which numbers appear ("spawn distribution").
+ *  - Three equal tiles in the 6-slot tray merge into N+1; a full tray without a merge loses.
  *
- * Move rules at every node:
- *  - If the tray has a pair and the grid has the third tile, ONLY instant merges are
- *    considered (finish existing pairs before starting new numbers).
- *  - A value v may only be picked when its reachable supply
- *    tray[v] + grid[v] + carry-from-lower-tiers >= 3 (or the pick merges instantly).
- *  - Moves are ranked by violation level; only the least-violating moves are expanded:
- *      +4 supply violation, +2 tray would hold >= 5 tiles without a guaranteed merge,
- *      +1 three or more distinct unmerged tile types in the tray.
- *  - Moves that fill all slots without a merge are dead and never expanded.
- *
- * Evaluation rewards merges and empty slots, rewards pairs that can be completed,
- * heavily penalises stranded tiles and 3+ distinct unmerged types, and prefers
- * clearing the biggest same-value clusters on the board.
- *
- * The returned plan is the leading run (up to MAX_BATCH) of identical taps on the best path.
+ * Decision pipeline (about 45 ms per call):
+ *  1. Beam search, up to 12 plies, on an "expected board" (mean-field refill).
+ *     If a path reaches the target, it is followed directly.
+ *  2. Otherwise the best few first moves are tested with thousands of random playouts
+ *     (random refills, heuristic policy). The move with the best average outcome
+ *     (death is punished hardest, progress toward the target is rewarded) is played.
+ *  3. A run of identical taps (up to MAX_BATCH) is returned as one batch when safe.
  */
 class GameSolver(private val slots: Int = 6) {
 
@@ -479,251 +473,496 @@ class GameSolver(private val slots: Int = 6) {
 
     companion object {
         const val MAXV = 32
-        const val MAX_DEPTH = 14
+        const val MAX_DEPTH = 12
         const val MAX_BATCH = 6
-        private const val BEAM = 260
-        private const val BUDGET_NS = 25_000_000L
+
+        private const val BEAM = 90
+        private const val BEAM_NS = 14_000_000L
+        private const val MC_NS = 28_000_000L
+        private const val MC_CANDS = 5
+        private const val MAX_ROUNDS = 400
+        private const val HORIZON = 50
+
+        private const val PROG = 1800.0
+        private const val SLOT = 45.0
+        private const val WIN_VAL = 4000.0
+        private const val DEAD_VAL = -2500.0
+        private const val PRIOR = 4.0
+        private val DIST_PEN = doubleArrayOf(0.0, 0.0, 25.0, 170.0, 500.0, 1000.0, 1600.0)
     }
 
     private class Node(
         val tray: IntArray,
-        val grid: IntArray,
+        val grid: DoubleArray,
         val size: Int,
-        val bonus: Int,
         val parent: Node?,
         val move: Int,
-        val depth: Int
+        val depth: Int,
+        val first: Int
     ) {
-        var score = 0
+        var score = 0.0
     }
 
-    private var w = 0
-    private var lastWin = false
-    private var lastDead = false
-    private var winNode: Node? = null
-    private var nodeCount = 0
-    private val tot = IntArray(MAXV + 2)
+    // ---- model of the game, learned while playing ----
+    private val hist = DoubleArray(MAXV)
+    private val f = DoubleArray(MAXV)
+    private val cum = DoubleArray(MAXV)
+    private var refill = 1.0
+    private var lastTarget = -1
+    private var lastGrid: IntArray? = null
+    private var lastTray: IntArray? = null
+    private var lastV = 0
+    private var lastK = 0
 
-    // ---- simulation ------------------------------------------------------
+    // ---- per-call working state ----
+    private var w = 0
+    private var stepWin = false
+    private var stepDead = false
+    private var winNode: Node? = null
+    private val rt = IntArray(MAXV)
+    private val rg = IntArray(MAXV)
+    private val rnd = java.util.SplittableRandom(20240607L)
+    private val inv3 = DoubleArray(48).also {
+        var x = 1.0
+        for (i in it.indices) {
+            it[i] = x
+            x /= 3.0
+        }
+    }
+
+    // ------------------------------------------------------------------ learning
+
+    private fun learn(trayC: IntArray, gridC: IntArray, target: Int) {
+        if (target != lastTarget) {
+            lastTarget = target
+            java.util.Arrays.fill(hist, 0.0)
+            lastGrid = null
+            lastTray = null
+            lastK = 0
+            return
+        }
+        val lg = lastGrid
+        val lt = lastTray
+        val k = lastK
+        lastGrid = null
+        lastTray = null
+        lastK = 0
+        if (lg == null || lt == null || k <= 0) return
+
+        // Did our taps really happen? Replay them on the old tray and compare.
+        val e = lt.copyOf()
+        for (i in 0 until k) {
+            e[lastV]++
+            var c = lastV
+            while (e[c] >= 3 && c + 1 < MAXV) {
+                e[c] -= 3
+                e[c + 1]++
+                c++
+            }
+        }
+        if (!e.contentEquals(trayC)) return
+
+        // New board = old board - tapped tiles + spawned tiles.
+        val d = IntArray(MAXV)
+        var sum = 0
+        var prevTotal = 0
+        for (u in 1 until MAXV) {
+            prevTotal += lg[u]
+            val base = lg[u] - (if (u == lastV) k else 0)
+            val diff = gridC[u] - base
+            if (diff < 0) return
+            d[u] = diff
+            sum += diff
+        }
+        if (sum > k) return
+        if (prevTotal >= 20) {
+            refill = (0.9 * refill + 0.1 * (sum.toDouble() / k)).coerceIn(0.0, 1.0)
+        }
+        if (sum == k) {
+            for (u in 1 until MAXV) hist[u] = hist[u] * 0.985 + d[u]
+        }
+    }
+
+    private fun buildModel(gridC: IntArray, total: Int) {
+        var hs = 0.0
+        for (u in 1 until MAXV) hs += hist[u]
+        for (u in 1 until MAXV) {
+            f[u] = (hist[u] + PRIOR * gridC[u] / total) / (hs + PRIOR)
+        }
+        f[0] = 0.0
+        cum[0] = 0.0
+        for (u in 1 until MAXV) cum[u] = cum[u - 1] + f[u]
+    }
+
+    private fun remember(trayC: IntArray, gridC: IntArray, v: Int, k: Int) {
+        lastGrid = gridC.copyOf()
+        lastTray = trayC.copyOf()
+        lastV = v
+        lastK = k
+    }
+
+    // ------------------------------------------------------------------ evaluation
+
+    private fun eval(t: IntArray, g: DoubleArray, size: Int, target: Int): Double {
+        var s = 0.0
+        var distinct = 0
+        var supPrev = 0.0
+        var trayPrev = 0
+        var pairReady = false
+        for (v in 1 until w) {
+            val c = t[v]
+            val sup = g[v] + (trayPrev + supPrev) / 3.0
+            if (c > 0) {
+                val d = target - v
+                s += c * (if (d <= 0) 1.0 else if (d < 48) inv3[d] else 0.0) * PROG
+                if (c < 3) {
+                    distinct++
+                    val need = 3 - c
+                    if (sup >= need - 0.001) {
+                        s += if (c == 2) 30.0 else 8.0
+                    } else {
+                        s -= 120.0 * (need - sup)
+                    }
+                    if (c == 2 && g[v] >= 0.9) pairReady = true
+                }
+            }
+            supPrev = sup
+            trayPrev = c
+        }
+        s -= SLOT * size
+        s -= DIST_PEN[minOf(distinct, DIST_PEN.size - 1)]
+        if (size >= 4 && !pairReady) s -= 220.0 * (size - 3)
+        return s
+    }
+
+    // ------------------------------------------------------------------ beam search
 
     private fun step(n: Node, v: Int, target: Int): Node {
-        val tray = n.tray.copyOf()
-        val grid = n.grid.copyOf()
-        grid[v]--
-        tray[v]++
+        val t = n.tray.copyOf()
+        val g = n.grid.copyOf()
+        g[v] = maxOf(0.0, g[v] - 1.0)
+        if (refill > 0.0) {
+            for (u in 1 until w) g[u] += f[u] * refill
+        }
+        t[v]++
         var size = n.size + 1
-        var bonus = n.bonus
-        lastWin = false
+        stepWin = false
         var cur = v
-        while (tray[cur] >= 3) {
-            tray[cur] -= 3
+        while (t[cur] >= 3) {
+            t[cur] -= 3
             size -= 3
-            val nxt = cur + 1
-            if (nxt >= w) {
-                lastWin = true
+            val nx = cur + 1
+            if (nx >= w || nx >= target) {
+                stepWin = true
                 break
             }
-            tray[nxt]++
+            t[nx]++
             size++
-            bonus += 40 + nxt * 4
-            if (nxt >= target) {
-                lastWin = true
+            cur = nx
+        }
+        stepDead = !stepWin && size >= slots
+        return Node(t, g, size, n, v, n.depth + 1, if (n.depth == 0) v else n.first)
+    }
+
+    /** 0 = children added, 1 = win found, 2 = no tiles to tap, 3 = every move is fatal. */
+    private fun expand(n: Node, target: Int, out: ArrayList<Node>): Int {
+        val thr = if (n.depth == 0) 0.99 else 0.75
+        var anyInstant = false
+        for (v in 1 until w) {
+            if (n.tray[v] == 2 && n.grid[v] >= thr) {
+                anyInstant = true
                 break
             }
-            cur = nxt
         }
-        lastDead = !lastWin && size >= slots
-        return Node(tray, grid, size, bonus, n, v, n.depth + 1)
-    }
-
-    private fun guaranteedMerge(n: Node): Boolean {
-        for (u in 1 until w) if (n.tray[u] == 2 && n.grid[u] > 0) return true
-        return false
-    }
-
-    private fun distinctUnmerged(n: Node): Int {
-        var d = 0
-        for (u in 1 until w) if (n.tray[u] in 1..2) d++
-        return d
-    }
-
-    private fun evaluate(n: Node): Int {
-        var score = n.bonus - n.size * 16
-        var prevTot = 0
-        var distinct = 0
-        var clusterPen = 0
+        var any = false
+        var added = 0
         for (v in 1 until w) {
-            val g = n.grid[v]
-            val c = n.tray[v]
-            val avail = g + prevTot / 3
-            val total = c + avail
-            prevTot = total
-            if (c in 1..2) {
-                distinct++
-                score += if (avail >= 3 - c) (if (c == 2) 14 else 5) else -60
+            if (n.grid[v] < thr) continue
+            any = true
+            // Finish an existing pair before starting anything new.
+            if (anyInstant && n.tray[v] != 2) continue
+            val ch = step(n, v, target)
+            if (stepWin) {
+                winNode = ch
+                return 1
             }
-            if (g > 0 && total >= 3) clusterPen += g * g
+            if (stepDead) continue
+            out.add(ch)
+            added++
         }
-        if (distinct >= 3) score -= 150 * (distinct - 2) else if (distinct == 2) score -= 12
-        score -= clusterPen / 4
-        return score
+        if (!any) return 2
+        return if (added == 0) 3 else 0
     }
 
-    private fun hashOf(n: Node): Long {
-        var h = -3750763034362895579L
+    private fun keyOf(n: Node): Long {
+        var h = 1469598103934665603L
         for (v in 1 until w) {
             h = (h xor n.tray[v].toLong()) * 1099511628211L
-            h = (h xor n.grid[v].toLong()) * 1099511628211L
+            h = (h xor Math.round(n.grid[v] * 2.0)) * 1099511628211L
         }
         return h
     }
 
-    /** 0 = children added, 1 = win found, 2 = no tiles left, 3 = every move is fatal. */
-    private fun expand(n: Node, target: Int, out: ArrayList<Node>): Int {
-        var prev = 0
-        for (v in 1 until w) {
-            tot[v] = n.tray[v] + n.grid[v] + prev / 3
-            prev = tot[v]
-        }
-        var anyInstant = false
-        var anyTile = false
-        for (v in 1 until w) {
-            if (n.grid[v] > 0) anyTile = true
-            if (n.tray[v] == 2 && n.grid[v] > 0) anyInstant = true
-        }
-        if (!anyTile) return 2
-
-        val kids = arrayOfNulls<Node>(w)
-        val lvls = IntArray(w)
-        var cnt = 0
-        var minLvl = Int.MAX_VALUE
-        for (v in 1 until w) {
-            if (n.grid[v] <= 0) continue
-            val instant = n.tray[v] == 2
-            if (anyInstant && !instant) continue
-            nodeCount++
-            val child = step(n, v, target)
-            if (lastWin) {
-                winNode = child
-                return 1
-            }
-            if (lastDead) continue
-            var lvl = 0
-            if (!instant && tot[v] < 3) lvl += 4
-            if (child.size >= 5 && !guaranteedMerge(child)) lvl += 2
-            if (distinctUnmerged(child) >= 3) lvl += 1
-            kids[cnt] = child
-            lvls[cnt] = lvl
-            cnt++
-            if (lvl < minLvl) minLvl = lvl
-        }
-        if (cnt == 0) return 3
-        for (i in 0 until cnt) if (lvls[i] == minLvl) out.add(kids[i]!!)
-        return 0
-    }
-
-    private fun planFrom(end: Node, rootGrid: IntArray, note: String): Plan? {
-        val moves = ArrayList<Int>()
-        var p: Node? = end
-        while (p != null && p.parent != null) {
-            moves.add(p.move)
-            p = p.parent
-        }
-        if (moves.isEmpty()) return null
-        moves.reverse()
-        val first = moves[0]
-        var k = 1
-        while (k < moves.size && k < MAX_BATCH && moves[k] == first) k++
-        k = minOf(k, rootGrid[first])
-        if (k < 1) return null
-        return Plan(first, k, note)
-    }
-
-    /** trayVals: values currently in the tray (empties omitted). gridCounts[v] = tiles of value v. */
-    fun solve(trayVals: IntArray, gridCounts: IntArray, target: Int): Plan? {
-        val t0 = System.nanoTime()
-        var maxPresent = 0
-        for (v in trayVals) if (v > maxPresent) maxPresent = v
-        for (v in 1 until minOf(gridCounts.size, MAXV)) if (gridCounts[v] > 0 && v > maxPresent) maxPresent = v
-        w = minOf(MAXV, maxOf(maxPresent + 4, target + 2))
-
-        val tray = IntArray(w)
-        var size = 0
-        for (v in trayVals) {
-            if (v in 1 until w) {
-                tray[v]++
-                size++
-            }
-        }
-        val grid = IntArray(w)
-        for (v in 1 until w) grid[v] = if (v < gridCounts.size) gridCounts[v] else 0
-
-        val root = Node(tray, grid, size, 0, null, 0, 0)
-        nodeCount = 0
-        winNode = null
-
+    private fun runBeam(root: Node, target: Int, deadline: Long): List<Node> {
         var frontier = ArrayList<Node>()
         frontier.add(root)
-        var depth = 0
+        var last: List<Node> = emptyList()
         val kids = ArrayList<Node>()
-
+        var depth = 0
         while (depth < MAX_DEPTH) {
             val next = ArrayList<Node>()
             val seen = HashMap<Long, Int>()
             for (n in frontier) {
                 kids.clear()
-                when (expand(n, target, kids)) {
-                    1 -> return planFrom(
-                        winNode!!, grid,
-                        "Deep beam: reaches target in ${winNode!!.depth} taps"
-                    )
-                    2 -> {
-                        // No tiles left on the grid: keep this state as it is.
-                        n.score = evaluate(n)
-                        next.add(n)
-                    }
-                    3 -> { /* every move from here is fatal: drop this branch */ }
-                    else -> for (k in kids) {
-                        k.score = evaluate(k)
-                        val key = hashOf(k)
-                        val idx = seen[key]
-                        if (idx == null) {
-                            seen[key] = next.size
-                            next.add(k)
-                        } else if (k.score > next[idx].score) {
-                            next[idx] = k
-                        }
+                val r = expand(n, target, kids)
+                if (r == 1) return listOf(winNode!!)
+                if (r != 0) continue
+                for (k in kids) {
+                    k.score = eval(k.tray, k.grid, k.size, target)
+                    val key = keyOf(k)
+                    val idx = seen[key]
+                    if (idx == null) {
+                        seen[key] = next.size
+                        next.add(k)
+                    } else if (k.score > next[idx].score) {
+                        next[idx] = k
                     }
                 }
             }
             if (next.isEmpty()) break
             next.sortByDescending { it.score }
             frontier = if (next.size > BEAM) ArrayList(next.subList(0, BEAM)) else next
+            last = frontier
             depth++
-            if (System.nanoTime() - t0 > BUDGET_NS && depth >= 2) break
+            if (System.nanoTime() > deadline && depth >= 3) break
         }
+        return last
+    }
 
-        var best: Node? = null
-        for (n in frontier) if (best == null || n.score > best.score) best = n
-        if (best != null && best.parent != null) {
-            val ms = (System.nanoTime() - t0) / 1_000_000
-            return planFrom(
-                best, grid,
-                "Beam d=$depth sc=${best.score} n=$nodeCount ${ms}ms"
-            )
-        }
+    // ------------------------------------------------------------------ Monte Carlo
 
-        // Every possible first move is fatal (or none exists): make the least bad move.
-        var bestV = -1
-        var bestKey = -1
+    private fun sample(): Int {
+        val r = rnd.nextDouble() * cum[w - 1]
+        for (u in 1 until w) if (r < cum[u]) return u
+        return w - 1
+    }
+
+    private fun aliveValue(size: Int, target: Int): Double {
+        var s = 0.0
+        var distinct = 0
         for (v in 1 until w) {
-            if (grid[v] <= 0) continue
-            val key = tray[v] * 10 + grid[v]
-            if (key > bestKey) {
-                bestKey = key
-                bestV = v
+            val c = rt[v]
+            if (c > 0) {
+                val d = target - v
+                s += c * (if (d <= 0) 1.0 else if (d < 48) inv3[d] else 0.0) * PROG
+                if (c < 3) distinct++
             }
         }
-        return if (bestV > 0) Plan(bestV, 1, "Forced move") else null
+        s -= SLOT * size
+        s -= DIST_PEN[minOf(distinct, DIST_PEN.size - 1)]
+        return s
+    }
+
+    /** Cheap playout policy: finish pairs, then match singles, then start the safest new number. */
+    private fun pickRollout(size: Int): Int {
+        var distinct = 0
+        var avail = 0
+        for (u in 1 until w) {
+            if (rt[u] in 1..2) distinct++
+            if (rg[u] > 0) avail++
+        }
+        if (avail == 0) return -1
+        if (rnd.nextInt(100) < 6) {
+            var k = rnd.nextInt(avail)
+            for (u in 1 until w) {
+                if (rg[u] > 0) {
+                    if (k == 0) return u
+                    k--
+                }
+            }
+        }
+        var bestV = -1
+        var bestP = Int.MIN_VALUE
+        for (u in 1 until w) {
+            if (rg[u] <= 0) continue
+            val c = rt[u]
+            val p: Int = if (c == 2) {
+                10000 + u
+            } else if (c == 1) {
+                5000 + minOf(rg[u], 8) * 10 + u
+            } else {
+                var q = u * 6 + minOf(rg[u], 6) * 3 - distinct * 60
+                if (rg[u] < 2) q -= 50
+                if (size >= 4) q -= 400
+                q
+            }
+            if (p > bestP) {
+                bestP = p
+                bestV = u
+            }
+        }
+        return bestV
+    }
+
+    private fun rollout(firstV: Int, t0: IntArray, g0: IntArray, size0: Int, target: Int): Double {
+        System.arraycopy(t0, 0, rt, 0, w)
+        System.arraycopy(g0, 0, rg, 0, w)
+        var size = size0
+        var v = firstV
+        var steps = 0
+        while (true) {
+            rg[v]--
+            if (refill >= 1.0 || rnd.nextDouble() < refill) rg[sample()]++
+            rt[v]++
+            size++
+            var cur = v
+            while (rt[cur] >= 3) {
+                rt[cur] -= 3
+                size -= 3
+                val nx = cur + 1
+                if (nx >= w || nx >= target) return WIN_VAL - steps
+                rt[nx]++
+                size++
+                cur = nx
+            }
+            steps++
+            if (size >= slots) return DEAD_VAL + steps * 6.0
+            if (steps >= HORIZON) break
+            v = pickRollout(size)
+            if (v < 0) break
+        }
+        return aliveValue(size, target)
+    }
+
+    // ------------------------------------------------------------------ batching
+
+    /** How many identical taps in a row are safe to fire without re-reading the board. */
+    private fun batchCount(
+        v: Int, leaf: Node?, trayC: IntArray, gridC: IntArray, size0: Int, target: Int
+    ): Int {
+        if (leaf == null || gridC[v] <= 0) return 1
+        val moves = ArrayList<Int>()
+        var p: Node? = leaf
+        while (p != null && p.parent != null) {
+            moves.add(p.move)
+            p = p.parent
+        }
+        moves.reverse()
+        var k = 0
+        while (k < moves.size && k < MAX_BATCH && moves[k] == v) k++
+        if (k < 1) k = 1
+        k = minOf(k, gridC[v])
+        if (k <= 1) return 1
+
+        val t = trayC.copyOf()
+        var size = size0
+        for (i in 0 until k) {
+            t[v]++
+            size++
+            var cur = v
+            while (t[cur] >= 3 && cur + 1 < MAXV) {
+                t[cur] -= 3
+                size -= 3
+                t[cur + 1]++
+                size++
+                cur++
+                if (cur >= target) return i + 1
+            }
+            if (size >= slots) return maxOf(1, i)
+        }
+        return k
+    }
+
+    // ------------------------------------------------------------------ public API
+
+    /** trayVals: values currently in the tray (empties omitted). gridCounts[v] = tiles of value v. */
+    fun solve(trayVals: IntArray, gridCounts: IntArray, target: Int): Plan? {
+        val t0 = System.nanoTime()
+
+        val trayC = IntArray(MAXV)
+        var size = 0
+        for (v in trayVals) {
+            if (v in 1 until MAXV) {
+                trayC[v]++
+                size++
+            }
+        }
+        val gridC = IntArray(MAXV)
+        var total = 0
+        for (v in 1 until MAXV) {
+            gridC[v] = if (v < gridCounts.size) gridCounts[v] else 0
+            total += gridC[v]
+        }
+        if (total == 0) return null
+
+        learn(trayC, gridC, target)
+        buildModel(gridC, total)
+
+        var maxPresent = 0
+        for (v in 1 until MAXV) if (trayC[v] > 0 || gridC[v] > 0) maxPresent = v
+        w = minOf(MAXV, maxOf(maxPresent + 4, target + 2))
+
+        val root = Node(
+            trayC.copyOf(w), DoubleArray(w) { gridC[it].toDouble() }, size, null, 0, 0, 0
+        )
+        winNode = null
+        val leaves = runBeam(root, target, t0 + BEAM_NS)
+
+        // A path to the target exists: follow it.
+        val win = winNode
+        if (win != null) {
+            val v = win.first
+            val k = batchCount(v, win, trayC, gridC, size, target)
+            remember(trayC, gridC, v, k)
+            return Plan(v, k, "Win path in ${win.depth} taps")
+        }
+
+        val bestLeaf = arrayOfNulls<Node>(MAXV)
+        for (n in leaves) {
+            val cur = bestLeaf[n.first]
+            if (cur == null || n.score > cur.score) bestLeaf[n.first] = n
+        }
+        var cands: List<Int> = (1 until MAXV)
+            .filter { bestLeaf[it] != null }
+            .sortedByDescending { bestLeaf[it]!!.score }
+            .take(MC_CANDS)
+
+        if (cands.isEmpty()) {
+            // Beam found nothing alive: still pick the least bad legal move.
+            val inst = (1 until w).filter { trayC[it] == 2 && gridC[it] > 0 }
+            cands = if (inst.isNotEmpty()) inst
+            else (1 until w).filter { gridC[it] > 0 }.take(MC_CANDS + 2)
+        }
+        if (cands.isEmpty()) return null
+
+        var chosen = cands[0]
+        var note = "Beam"
+        if (cands.size >= 2) {
+            val n = cands.size
+            val sum = DoubleArray(n)
+            var rounds = 0
+            val end = System.nanoTime() + MC_NS
+            while (rounds < MAX_ROUNDS) {
+                for (i in 0 until n) {
+                    for (r in 0 until 3) {
+                        sum[i] += rollout(cands[i], trayC, gridC, size, target)
+                    }
+                }
+                rounds++
+                if (System.nanoTime() >= end) break
+            }
+            if (rounds >= 3) {
+                var bi = 0
+                for (i in 1 until n) if (sum[i] > sum[bi]) bi = i
+                chosen = cands[bi]
+                note = "MC ${(sum[bi] / (rounds * 3)).toInt()} x${rounds * 3}"
+            }
+        }
+
+        val k = batchCount(chosen, bestLeaf[chosen], trayC, gridC, size, target)
+        remember(trayC, gridC, chosen, k)
+        val ms = (System.nanoTime() - t0) / 1_000_000
+        val rf = (refill * 100).toInt()
+        return Plan(chosen, k, "$note refill=$rf% ${ms}ms")
     }
 }
