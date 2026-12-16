@@ -55,11 +55,42 @@ class FloatingBotService : Service() {
         private const val CHANNEL = "tripletbot"
         private const val NOTIF_ID = 42
 
-        /** Pause after a tap before re-reading: lets the tile-fly animation register. */
-        private const val LOOP_DELAY_MS = 110L
-        private const val TAP_MS = 25L
-        private const val BATCH_GAP_MS = 45L
-        private const val STABLE_GAP_MS = 40L
+        // Fallback taps (fractions of the screen) used only when OCR cannot find the button.
+        private const val RETRY_FALLBACK_X = 0.50f
+        private const val RETRY_FALLBACK_Y = 0.85f
+        private const val COLLECT_FALLBACK_X = 0.50f
+        private const val COLLECT_FALLBACK_Y = 0.72f
+
+        // "Upgrade Number" popup close button.
+        private const val UPGRADE_X = 0.88f
+        private const val UPGRADE_Y = 0.274f
+    }
+
+    /** loopMs = settle time after taps, stableMs = re-read gap, tapMs = press length. */
+    private enum class Speed(
+        val label: String, val loopMs: Long, val stableMs: Long, val tapMs: Long, val gapMs: Long
+    ) {
+        X1("1x", 110L, 40L, 25L, 45L),
+        X2("2x", 55L, 20L, 22L, 22L),
+        MAX("MAX", 28L, 10L, 18L, 10L)
+    }
+
+    private class Recovery {
+        var outsideTicks = 0
+        var failedMiss = 0
+        var levelMiss = 0
+        var upgradeTries = 0
+        var adTaps = 0
+        var unknownTicks = 0
+
+        fun reset() {
+            outsideTicks = 0
+            failedMiss = 0
+            levelMiss = 0
+            upgradeTries = 0
+            adTaps = 0
+            unknownTicks = 0
+        }
     }
 
     private lateinit var wm: WindowManager
@@ -69,6 +100,9 @@ class FloatingBotService : Service() {
 
     @Volatile
     private var running = false
+
+    @Volatile
+    private var speed = Speed.X2
 
     // ---- capture ----
     private var projection: MediaProjection? = null
@@ -88,10 +122,16 @@ class FloatingBotService : Service() {
     @Volatile
     private var headerRef = 0
 
+    private val pow3 = LongArray(30).also {
+        it[0] = 1L
+        for (i in 1 until 30) it[i] = it[i - 1] * 3L
+    }
+
     // ---- UI ----
     private var widget: LinearLayout? = null
     private lateinit var widgetParams: WindowManager.LayoutParams
     private var toggleBtn: Button? = null
+    private var speedBtn: Button? = null
     private var statusTv: TextView? = null
     private var calibView: CalibrationOverlayView? = null
 
@@ -110,9 +150,10 @@ class FloatingBotService : Service() {
         recognizer = TextRecognition.getClient(TextRecognizerOptions.DEFAULT_OPTIONS)
         palette = PaletteMatcher(CalibrationStore.prefs(this))
         parser = BoardParser(palette, recognizer)
+        speed = Speed.values().getOrElse(CalibrationStore.prefs(this).getInt("speed", 1)) { Speed.X2 }
+        // The window guard only reports now; the loop recovers on its own.
         AutoTapAccessibilityService.onAdDetected = { reason ->
-            running = false
-            main.post { stopBot("Ad / window change: $reason", true) }
+            if (running) setStatus("Window: $reason")
         }
     }
 
@@ -148,7 +189,7 @@ class FloatingBotService : Service() {
         )
         val n = Notification.Builder(this, CHANNEL)
             .setContentTitle("Triplet Bot is ready")
-            .setContentText("Use the floating widget to start or stop.")
+            .setContentText("Use the floating widget to start or pause.")
             .setSmallIcon(android.R.drawable.ic_media_play)
             .setOngoing(true)
             .build()
@@ -257,13 +298,13 @@ class FloatingBotService : Service() {
         Button(this).apply {
             text = label
             isAllCaps = false
-            textSize = 13f
+            textSize = 12f
             setTextColor(Color.WHITE)
             minHeight = 0
             minimumHeight = 0
             minWidth = 0
             minimumWidth = 0
-            setPadding(dp(12), dp(6), dp(12), dp(6))
+            setPadding(dp(10), dp(6), dp(10), dp(6))
             background = rounded(color, 18)
         }
 
@@ -286,31 +327,37 @@ class FloatingBotService : Service() {
             gravity = Gravity.CENTER_VERTICAL
         }
         val toggle = styledButton("▶ START", Color.parseColor("#2E7D32")).apply {
-            setOnClickListener { if (running) stopBot("Stopped", false) else startBot() }
+            setOnClickListener { if (running) stopBot("Paused", false) else startBot() }
         }
         val gridBtn = styledButton("🎯 SET GRID", Color.parseColor("#455A64")).apply {
             setOnClickListener { openCalibration() }
+        }
+        val spd = styledButton("⚡ ${speed.label}", Color.parseColor("#6A1B9A")).apply {
+            setOnClickListener { cycleSpeed() }
         }
         val status = TextView(this).apply {
             text = "Ready"
             textSize = 11f
             setTextColor(Color.parseColor("#CFD8DC"))
             setPadding(dp(4), dp(4), 0, 0)
-            maxWidth = dp(230)
+            maxWidth = dp(260)
         }
         row.addView(toggle)
-        row.addView(
-            gridBtn,
-            LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT
-            ).apply { leftMargin = dp(6) }
-        )
+        for (b in listOf(gridBtn, spd)) {
+            row.addView(
+                b,
+                LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT
+                ).apply { leftMargin = dp(6) }
+            )
+        }
         col.addView(row)
         col.addView(status)
         root.addView(handle)
         root.addView(col)
 
         toggleBtn = toggle
+        speedBtn = spd
         statusTv = status
 
         widgetParams = WindowManager.LayoutParams(
@@ -369,14 +416,34 @@ class FloatingBotService : Service() {
         )
     }
 
+    /** Moves the widget into the empty band between the tray and the grid. */
+    private fun relocateWidget() {
+        val (_, sh) = CalibrationStore.screenSize(this)
+        val y = cal?.tray?.bottom?.toInt()?.plus(dp(10)) ?: (sh * 0.32f).toInt()
+        main.post {
+            widgetParams.x = dp(8)
+            widgetParams.y = y
+            widget?.let { runCatching { wm.updateViewLayout(it, widgetParams) } }
+            updateWidgetRect()
+        }
+    }
+
     private fun setStatus(msg: String) {
         main.post { statusTv?.text = msg }
+    }
+
+    private fun cycleSpeed() {
+        val all = Speed.values()
+        speed = all[(speed.ordinal + 1) % all.size]
+        CalibrationStore.prefs(this).edit().putInt("speed", speed.ordinal).apply()
+        speedBtn?.text = "⚡ ${speed.label}"
+        setStatus("Speed ${speed.label}")
     }
 
     private fun refreshToggle(adDetected: Boolean) {
         val b = toggleBtn ?: return
         b.text = when {
-            running -> "⏸ STOP"
+            running -> "⏸ PAUSE"
             adDetected -> "▶ START (Ad Detected)"
             else -> "▶ START"
         }
@@ -411,6 +478,9 @@ class FloatingBotService : Service() {
         updateWidgetRect()
 
         svc.arm(gamePkg)
+        svc.armedActivity?.let {
+            CalibrationStore.prefs(this).edit().putString("game_act", it).apply()
+        }
         running = true
         refreshToggle(false)
         setStatus("Running…")
@@ -437,7 +507,7 @@ class FloatingBotService : Service() {
     // ------------------------------------------------------------------ calibration
 
     private fun openCalibration() {
-        if (running) stopBot("Stopped for calibration", false)
+        if (running) stopBot("Paused for calibration", false)
         if (!projectionActive) {
             setStatus("Grant screen capture first")
             return
@@ -496,7 +566,7 @@ class FloatingBotService : Service() {
         }, 350)
     }
 
-    // ------------------------------------------------------------------ main loop
+    // ------------------------------------------------------------------ helpers
 
     private fun gridPoint(c: Calibration, r: Int, col: Int): Pair<Float, Float> {
         val cw = c.grid.width() / BoardParser.N
@@ -504,34 +574,236 @@ class FloatingBotService : Service() {
         return Pair(c.grid.left + cw * (col + 0.5f), c.grid.top + ch * (r + 0.5f))
     }
 
+    /** Total tile mass (tray + grid). Taps and merges conserve it, so a drop means "tile in flight". */
+    private fun massOf(st: BoardState): Long {
+        var m = 0L
+        for (v in st.tray) if (v in 1..29) m += pow3[v - 1]
+        for (row in st.grid) for (v in row) if (v in 1..29) m += pow3[v - 1]
+        return m
+    }
+
+    /** Tap that never hits our own widget: if the point is covered, the widget moves away. */
+    private suspend fun tapAt(svc: AutoTapAccessibilityService, x: Float, y: Float, ms: Long): Boolean {
+        if (widgetRect.contains(x.toInt(), y.toInt())) {
+            relocateWidget()
+            return false
+        }
+        return svc.tap(x, y, ms)
+    }
+
+    // ------------------------------------------------------------------ autonomous recovery
+
+    /**
+     * Called when the board is not visible. Returns true if it acted (tapped / pressed BACK).
+     * Order: foreground watchdog, Upgrade Number popup, Level Up popup, FAILED screen, then ads.
+     */
+    private suspend fun recover(
+        frame: Bitmap,
+        svc: AutoTapAccessibilityService,
+        gamePkg: String,
+        sw: Int,
+        sh: Int,
+        rec: Recovery
+    ): Boolean {
+        // ---- Foreground watchdog: we must never sit outside the game ----
+        val fg = svc.foregroundPackage()
+        if (fg != null && fg != gamePkg && fg != packageName) {
+            rec.outsideTicks++
+            if (rec.outsideTicks >= 2) {
+                if (rec.outsideTicks % 4 == 0) {
+                    val act = CalibrationStore.prefs(this).getString("game_act", null)
+                    svc.relaunchGame(gamePkg, act)
+                    setStatus("Watchdog: relaunching game")
+                } else {
+                    svc.pressBack()
+                    setStatus("Watchdog: BACK out of $fg")
+                }
+                return true
+            }
+            return false
+        }
+        rec.outsideTicks = 0
+
+        val items = parser.ocrScreen(frame, sw, sh)
+        val all = items.joinToString(" ") { it.text }
+        val tapMs = 40L
+
+        // ---- "Upgrade Number" popup: close with the X, never watch the ad ----
+        if (all.contains("upgrade number") || (all.contains("upgrade") && all.contains("lowest tile"))) {
+            rec.upgradeTries++
+            val cm = resources.displayMetrics.densityDpi / 2.54f
+            val pt: Pair<Float, Float> = when (rec.upgradeTries) {
+                1 -> Pair(sw * UPGRADE_X, sh * UPGRADE_Y)
+                2 -> Pair(sw * (UPGRADE_X + 0.02f), sh * (UPGRADE_Y - 0.01f))
+                3 -> parser.findCloseIconIn(
+                    frame,
+                    Rect((sw * 0.62f).toInt(), (sh * 0.16f).toInt(), sw, (sh * 0.42f).toInt()),
+                    cm
+                ) ?: Pair(sw * UPGRADE_X, sh * UPGRADE_Y)
+                else -> {
+                    rec.upgradeTries = 0
+                    Pair(sw * UPGRADE_X, sh * UPGRADE_Y)
+                }
+            }
+            tapAt(svc, pt.first, pt.second, tapMs)
+            setStatus("Popup: closing Upgrade Number")
+            return true
+        }
+
+        // ---- LEVEL UP -> COLLECT ----
+        if (all.contains("level up") || all.contains("levelup") ||
+            (all.contains("level") && all.contains("collect"))
+        ) {
+            val btn = items.firstOrNull { it.text.trim() == "collect" }
+                ?: items.firstOrNull { it.text.contains("collect") && !it.text.contains("watch") }
+            if (btn != null) {
+                tapAt(svc, btn.cx(), btn.cy(), tapMs)
+                rec.levelMiss = 0
+                setStatus("Popup: LEVEL UP → COLLECT")
+                return true
+            }
+            rec.levelMiss++
+            if (rec.levelMiss >= 4) {
+                tapAt(svc, sw * COLLECT_FALLBACK_X, sh * COLLECT_FALLBACK_Y, tapMs)
+                rec.levelMiss = 0
+                return true
+            }
+            return false
+        }
+
+        // ---- FAILED -> RETRY (never REVIVE / coins) ----
+        if (all.contains("failed") || all.contains("retry")) {
+            val btn = items.firstOrNull { it.text.trim() == "retry" }
+                ?: items.firstOrNull {
+                    it.text.contains("retry") && !it.text.contains("revive") && !it.text.contains("333")
+                }
+            if (btn != null) {
+                tapAt(svc, btn.cx(), btn.cy(), tapMs)
+                rec.failedMiss = 0
+                setStatus("Game over → RETRY")
+                return true
+            }
+            rec.failedMiss++
+            if (rec.failedMiss >= 6) {
+                tapAt(svc, sw * RETRY_FALLBACK_X, sh * RETRY_FALLBACK_Y, tapMs)
+                rec.failedMiss = 0
+                return true
+            }
+            return false
+        }
+
+        // ---- Smart ad closer ----
+        val cm = resources.displayMetrics.densityDpi / 2.54f
+        val hit = findAdClose(items, frame, sw, sh, cm)
+        if (hit != null) {
+            rec.adTaps++
+            tapAt(svc, hit.first, hit.second, tapMs)
+            setStatus("Ad: close tap #${rec.adTaps}")
+            return true
+        }
+
+        rec.unknownTicks++
+        setStatus("Ad / unknown screen: waiting for close button…")
+        // After ~30 s on an unrecognised screen, try BACK once in a while.
+        if (rec.unknownTicks % 25 == 0) {
+            svc.pressBack()
+            return true
+        }
+        return false
+    }
+
+    /**
+     * Looks for a way out of an ad: "Skip"/"Close" text, an X / ">>" symbol inside the
+     * 1 cm border strip (1.6 cm at the top for the status bar), or an X icon found by
+     * contrast in the four screen corners. A "Skip in 5" countdown is ignored.
+     */
+    private fun findAdClose(
+        items: List<OcrItem>, frame: Bitmap, sw: Int, sh: Int, cm: Float
+    ): Pair<Float, Float>? {
+        val edge = cm * 1.0f
+        val topEdge = cm * 1.6f
+        fun inBorder(item: OcrItem): Boolean {
+            val cx = item.cx()
+            val cy = item.cy()
+            return cx <= edge || cx >= sw - edge || cy <= topEdge || cy >= sh - edge
+        }
+
+        // Rewarded / playable ads: the X sits right after the "Reward granted" text.
+        for (item in items) {
+            val t = item.text.trim()
+            if (t.contains("reward granted") || t.contains("reward earned")) {
+                val endsWithX = t.endsWith("x") || t.endsWith("×") ||
+                    t.endsWith("✕") || t.endsWith("✖")
+                val x = if (endsWithX) item.rect.right - sw * 0.02f
+                else item.rect.right + sw * 0.05f
+                return Pair(x.coerceAtMost(sw * 0.97f), item.cy())
+            }
+        }
+
+        for (item in items) {
+            val t = item.text.trim().trim('(', ')', '[', ']', '|', ' ')
+            if (t.isEmpty() || t.length > 16) continue
+            val isSkip = t.contains("skip") && t.none { it.isDigit() }
+            val isClose = t == "close" || t == "close ad" || t == "close ads"
+            val isSymbol = t == "x" || t == "×" || t == "✕" || t == "✖" || t == ">>" || t == ">>|" || t == "»"
+            if (isSkip || isClose || (isSymbol && inBorder(item))) {
+                return Pair(item.cx(), item.cy())
+            }
+        }
+        return parser.findCloseIcon(frame, sw, sh, cm)
+    }
+
+    // ------------------------------------------------------------------ main loop
+
     private suspend fun runLoop() {
         val c = cal ?: return
         val ref = headerRef
+        val gamePkg = CalibrationStore.gamePackage(this) ?: return
+        val (sw, sh) = CalibrationStore.screenSize(this)
         var target = CalibrationStore.target(this)
         var cycle = 0
         var idle = 0
         var unreadable = 0
+        var fullTicks = 0
         var tapFails = 0
+        var boardBad = 0
         var lastSig = ""
+        var preTapSig: String? = null
+        var tapTime = 0L
+        var massFloor = -1L
+        var floorSince = 0L
+        val rec = Recovery()
 
         while (currentCoroutineContext().isActive && running) {
-            val t0 = SystemClock.elapsedRealtime()
+            val sp = speed
             val svc = AutoTapAccessibilityService.instance
-            if (svc == null || !svc.tapsEnabled) {
-                pauseFromLoop("Guard tripped or accessibility lost")
+            if (svc == null) {
+                pauseFromLoop("Accessibility service lost")
                 return
             }
+            if (!svc.tapsEnabled) return // user paused
             val frame = grabFrame()
             if (frame == null) {
                 delay(30)
                 continue
             }
 
-            // Layer 2: board must be visibly intact before we even read it.
+            // Layer 2: board must be visibly intact. Otherwise recover instead of pausing.
             if (!parser.quickCheck(frame, c, ref)) {
-                pauseFromLoop("Board hidden (ad / popup) - paused")
-                return
+                boardBad++
+                massFloor = -1L
+                preTapSig = null
+                lastSig = ""
+                if (boardBad < 2) {
+                    delay(60)
+                    continue
+                }
+                val acted = recover(frame, svc, gamePkg, sw, sh, rec)
+                delay(if (acted) 650L else 1200L)
+                continue
             }
+            boardBad = 0
+            rec.reset()
 
             val st = parser.parse(frame, c)
             if (cycle % 30 == 0) {
@@ -547,27 +819,50 @@ class FloatingBotService : Service() {
             if (st.unknownTray > 0 || st.unknownGrid > 6) {
                 unreadable++
                 if (unreadable > 8) {
-                    pauseFromLoop("Cannot read tiles - recalibrate")
-                    return
+                    unreadable = 0
+                    val acted = recover(frame, svc, gamePkg, sw, sh, rec)
+                    delay(if (acted) 650L else 1200L)
+                } else {
+                    delay(60)
                 }
-                delay(80)
                 continue
             }
             unreadable = 0
 
-            // Let tile-fly animations settle: act only on two identical consecutive reads.
-            val sig = st.signature()
-            if (sig != lastSig) {
-                lastSig = sig
-                delay(STABLE_GAP_MS)
+            // Tile-fly guard: total mass must not dip, and the board must have changed after a tap.
+            val now = SystemClock.elapsedRealtime()
+            val mass = massOf(st)
+            if (massFloor >= 0 && mass < massFloor && now - floorSince < 450) {
+                delay(12)
                 continue
             }
+            val sig = st.signature()
+            if (preTapSig != null && sig == preTapSig && now - tapTime < 300) {
+                delay(12)
+                continue
+            }
+            // Act only on two identical consecutive reads.
+            if (sig != lastSig) {
+                lastSig = sig
+                delay(sp.stableMs)
+                continue
+            }
+            massFloor = -1L
+            preTapSig = null
 
             val trayCount = st.tray.count { it > 0 }
             if (trayCount >= BoardParser.SLOTS) {
-                pauseFromLoop("Tray full - game over?")
-                return
+                fullTicks++
+                if (fullTicks >= 40) {
+                    fullTicks = 0
+                    val acted = recover(frame, svc, gamePkg, sw, sh, rec)
+                    delay(if (acted) 650L else 1200L)
+                } else {
+                    delay(250)
+                }
+                continue
             }
+            fullTicks = 0
 
             val gridCounts = IntArray(GameSolver.MAXV)
             for (row in st.grid) for (v in row) if (v in 1 until GameSolver.MAXV) gridCounts[v]++
@@ -575,10 +870,12 @@ class FloatingBotService : Service() {
             if (plan == null) {
                 idle++
                 if (idle >= 8) {
-                    pauseFromLoop("No moves found - paused")
-                    return
+                    idle = 0
+                    val acted = recover(frame, svc, gamePkg, sw, sh, rec)
+                    delay(if (acted) 650L else 1200L)
+                } else {
+                    delay(sp.loopMs)
                 }
-                delay(LOOP_DELAY_MS)
                 continue
             }
             idle = 0
@@ -593,38 +890,35 @@ class FloatingBotService : Service() {
                 }
             }
 
+            var tapped = 0
             for ((i, cell) in cells.withIndex()) {
                 if (!running || !svc.tapsEnabled) return
-                // Layer 2 again before EVERY tap.
+                // Layer 2 again before EVERY tap. A popup/ad appearing mid-batch ends the batch.
                 val f = grabFrame()
-                if (f == null || !parser.quickCheck(f, c, ref)) {
-                    pauseFromLoop("Board hidden before tap - paused")
-                    return
-                }
+                if (f == null || !parser.quickCheck(f, c, ref)) break
                 val (x, y) = gridPoint(c, cell.first, cell.second)
-                val wr = widgetRect
-                if (wr.contains(x.toInt(), y.toInt())) {
-                    pauseFromLoop("Widget covers the grid - move it")
-                    return
-                }
-                val ok = svc.tap(x, y, TAP_MS)
+                val ok = tapAt(svc, x, y, sp.tapMs)
                 if (!ok) {
                     tapFails++
-                    if (!running || !svc.tapsEnabled) return
-                    if (tapFails >= 3) {
-                        pauseFromLoop("Taps are failing - paused")
-                        return
+                    if (tapFails >= 5) {
+                        tapFails = 0
+                        delay(400)
                     }
                     break
                 }
                 tapFails = 0
-                if (i < cells.size - 1) delay(BATCH_GAP_MS)
+                tapped++
+                if (i < cells.size - 1) delay(sp.gapMs)
             }
-            lastSig = "" // force a fresh stable read after tapping
-
-            val spent = SystemClock.elapsedRealtime() - t0
-            delay((LOOP_DELAY_MS + 40 - spent).coerceAtLeast(60L))
-            setStatus("Target $target · ${plan.note}")
+            if (tapped > 0) {
+                massFloor = mass
+                floorSince = SystemClock.elapsedRealtime()
+                preTapSig = sig
+                tapTime = floorSince
+                lastSig = ""
+            }
+            if (cycle % 5 == 0) setStatus("Target $target · ${speed.label} · ${plan.note}")
+            delay(sp.loopMs)
         }
     }
 }
