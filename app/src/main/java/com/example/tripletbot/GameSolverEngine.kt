@@ -2,10 +2,12 @@ package com.example.tripletbot
 
 import android.content.SharedPreferences
 import android.graphics.Bitmap
+import android.graphics.Rect
 import android.graphics.RectF
 import com.google.mlkit.vision.common.InputImage
 import com.google.mlkit.vision.text.TextRecognizer
 import kotlinx.coroutines.tasks.await
+import kotlin.math.abs
 
 private fun red(c: Int) = (c shr 16) and 0xFF
 private fun grn(c: Int) = (c shr 8) and 0xFF
@@ -123,6 +125,12 @@ class BoardState(
 ) {
     fun signature(): String =
         tray.joinToString(",") + "|" + grid.joinToString("/") { it.joinToString(",") }
+}
+
+/** One OCR result (a line or a single word) with its bounding box in screen pixels. */
+class OcrItem(val text: String, val rect: Rect) {
+    fun cx(): Float = rect.exactCenterX()
+    fun cy(): Float = rect.exactCenterY()
 }
 
 class BoardParser(
@@ -315,14 +323,155 @@ class BoardParser(
             if (crop !== bmp) crop.recycle()
         }
     }
+
+    // ------------------------------------------------------------------
+    // Popup / ad support
+    // ------------------------------------------------------------------
+
+    /**
+     * Full-screen OCR used only on non-board screens (popups, ads, game over).
+     * Returns both whole lines and single words, lower-cased, in screen pixels.
+     */
+    suspend fun ocrScreen(bmp: Bitmap, sw: Int, sh: Int): List<OcrItem> {
+        val w = minOf(sw, bmp.width)
+        val h = minOf(sh, bmp.height)
+        val crop = Bitmap.createBitmap(bmp, 0, 0, w, h)
+        return try {
+            val res = recognizer.process(InputImage.fromBitmap(crop, 0)).await()
+            val out = ArrayList<OcrItem>()
+            for (block in res.textBlocks) {
+                for (line in block.lines) {
+                    line.boundingBox?.let { out.add(OcrItem(line.text.lowercase(), it)) }
+                    for (el in line.elements) {
+                        el.boundingBox?.let { out.add(OcrItem(el.text.lowercase(), it)) }
+                    }
+                }
+            }
+            out
+        } catch (e: Exception) {
+            emptyList()
+        } finally {
+            if (crop !== bmp) crop.recycle()
+        }
+    }
+
+    /**
+     * Contrast-based "X" icon finder for one region. Slides a box over the region and
+     * looks for two diagonals of uniform brightness (the X strokes) that contrast
+     * strongly with a uniform background sampled between the arms. Works for dark X
+     * on light and light X on dark. Returns the centre in screen pixels, or null.
+     */
+    fun findCloseIconIn(bmp: Bitmap, region: Rect, cm: Float): Pair<Float, Float>? {
+        val l = region.left.coerceIn(0, bmp.width - 1)
+        val t = region.top.coerceIn(0, bmp.height - 1)
+        val r = region.right.coerceIn(l + 1, bmp.width)
+        val b = region.bottom.coerceIn(t + 1, bmp.height)
+        val w = r - l
+        val h = b - t
+        if (w < 24 || h < 24) return null
+
+        val px = IntArray(w * h)
+        bmp.getPixels(px, 0, w, l, t, w, h)
+        val lum = IntArray(w * h)
+        for (i in px.indices) {
+            val c = px[i]
+            lum[i] = (((c shr 16) and 0xFF) * 299 + ((c shr 8) and 0xFF) * 587 + (c and 0xFF) * 114) / 1000
+        }
+
+        var best = 0
+        var bx = 0f
+        var by = 0f
+        val d1 = IntArray(7)
+        val d2 = IntArray(7)
+        for (halfCm in floatArrayOf(0.08f, 0.12f, 0.17f, 0.24f)) {
+            val hs = (cm * halfCm).toInt().coerceAtLeast(8)
+            val margin = (hs * 0.7f).toInt() + 1
+            val stride = 2
+            var cy = margin
+            while (cy < h - margin) {
+                var cx = margin
+                while (cx < w - margin) {
+                    var s1 = 0
+                    var s2 = 0
+                    for (k in 0 until 7) {
+                        val o = ((k - 3) * 0.22f * hs).toInt()
+                        d1[k] = lum[(cy + o) * w + (cx + o)]
+                        d2[k] = lum[(cy - o) * w + (cx + o)]
+                        s1 += d1[k]
+                        s2 += d2[k]
+                    }
+                    val m1 = s1 / 7
+                    val m2 = s2 / 7
+                    var dev = 0
+                    for (k in 0 until 7) {
+                        dev = maxOf(dev, abs(d1[k] - m1), abs(d2[k] - m2))
+                    }
+                    if (dev <= 40 && abs(m1 - m2) <= 40) {
+                        val o = (0.6f * hs).toInt()
+                        val r1 = lum[cy * w + cx + o]
+                        val r2 = lum[cy * w + cx - o]
+                        val r3 = lum[(cy + o) * w + cx]
+                        val r4 = lum[(cy - o) * w + cx]
+                        val mr = (r1 + r2 + r3 + r4) / 4
+                        val devR = maxOf(abs(r1 - mr), abs(r2 - mr), abs(r3 - mr), abs(r4 - mr))
+                        val diff = abs((m1 + m2) / 2 - mr)
+                        if (devR <= 45 && diff >= 90) {
+                            val score = diff - maxOf(dev, devR)
+                            if (score > best) {
+                                best = score
+                                bx = (l + cx).toFloat()
+                                by = (t + cy).toFloat()
+                            }
+                        }
+                    }
+                    cx += stride
+                }
+                cy += stride
+            }
+        }
+        return if (best >= 70) Pair(bx, by) else null
+    }
+
+    /** Scans the four screen corners (top-right first) for a close "X" icon. */
+    fun findCloseIcon(bmp: Bitmap, sw: Int, sh: Int, cm: Float): Pair<Float, Float>? {
+        val ww = (cm * 2.0f).toInt().coerceAtLeast(80)
+        val wt = (cm * 2.4f).toInt().coerceAtLeast(80)
+        val rects = listOf(
+            Rect(sw - ww, 0, sw, wt),
+            Rect(0, 0, ww, wt),
+            Rect(sw - ww, sh - ww, sw, sh),
+            Rect(0, sh - ww, ww, sh)
+        )
+        for (rect in rects) {
+            val hit = findCloseIconIn(bmp, rect, cm)
+            if (hit != null) return hit
+        }
+        return null
+    }
 }
 
 /**
- * Pro Lookahead & Fast-Batch Solver:
- * - 9-ply search to spot multi-step chain merges (e.g., 5 -> 6 -> 7 -> 8).
- * - Blocks dead picks where total reachable supply (tray + grid + lower cascade) < 3.
- * - Penalizes tray fragmentation (too many distinct unmerged tile types) and leftover singles.
- * - Batches up to 6 identical moves in a row for 2x faster continuous pickup.
+ * Deep beam-search solver (up to 14 plies, ~25 ms budget per call).
+ *
+ * State = tile counts per value in the tray and on the grid (positions do not matter).
+ * Each ply expands every legal move, simulates merges and chain reactions, removes
+ * duplicate states, scores them and keeps the best BEAM states.
+ *
+ * Move rules at every node:
+ *  - If the tray has a pair and the grid has the third tile, ONLY instant merges are
+ *    considered (finish existing pairs before starting new numbers).
+ *  - A value v may only be picked when its reachable supply
+ *    tray[v] + grid[v] + carry-from-lower-tiers >= 3 (or the pick merges instantly).
+ *  - Moves are ranked by violation level; only the least-violating moves are expanded:
+ *      +4 supply violation, +2 tray would hold >= 5 tiles without a guaranteed merge,
+ *      +1 three or more distinct unmerged tile types in the tray.
+ *  - Moves that fill all slots without a merge are dead and never expanded.
+ *
+ * Evaluation rewards merges and empty slots, rewards pairs that can be completed,
+ * heavily penalises stranded tiles and 3+ distinct unmerged types, and prefers
+ * clearing the biggest same-value clusters on the board.
+ *
+ * The returned plan is the leading run (up to MAX_BATCH) of identical taps on the best path.
  */
 class GameSolver(private val slots: Int = 6) {
 
@@ -330,195 +479,251 @@ class GameSolver(private val slots: Int = 6) {
 
     companion object {
         const val MAXV = 32
-        private const val DEPTH = 9
-        private const val NODE_LIMIT = 90_000
-        private const val BIG = 2_000_000
+        const val MAX_DEPTH = 14
+        const val MAX_BATCH = 6
+        private const val BEAM = 260
+        private const val BUDGET_NS = 25_000_000L
     }
 
-    private class St(val tray: IntArray, val grid: IntArray, var size: Int, var merges: Int) {
-        fun copy() = St(tray.copyOf(), grid.copyOf(), size, merges)
+    private class Node(
+        val tray: IntArray,
+        val grid: IntArray,
+        val size: Int,
+        val bonus: Int,
+        val parent: Node?,
+        val move: Int,
+        val depth: Int
+    ) {
+        var score = 0
     }
 
-    private var nodes = 0
-    private val pv = Array(DEPTH + 2) { IntArray(DEPTH + 2) }
-    private val pvLen = IntArray(DEPTH + 2)
+    private var w = 0
+    private var lastWin = false
+    private var lastDead = false
+    private var winNode: Node? = null
+    private var nodeCount = 0
+    private val tot = IntArray(MAXV + 2)
 
-    /** Taps one tile of value v; returns 1 = target reached, -1 = tray full, 0 = continue. */
-    private fun apply(s: St, v: Int, target: Int): Int {
-        s.grid[v]--
-        s.tray[v]++
-        s.size++
+    // ---- simulation ------------------------------------------------------
+
+    private fun step(n: Node, v: Int, target: Int): Node {
+        val tray = n.tray.copyOf()
+        val grid = n.grid.copyOf()
+        grid[v]--
+        tray[v]++
+        var size = n.size + 1
+        var bonus = n.bonus
+        lastWin = false
         var cur = v
-        while (s.tray[cur] >= 3) {
-            s.tray[cur] -= 3
-            s.size -= 3
-            s.merges++
+        while (tray[cur] >= 3) {
+            tray[cur] -= 3
+            size -= 3
             val nxt = cur + 1
-            if (nxt >= MAXV) return 1
-            s.tray[nxt]++
-            s.size++
-            if (nxt >= target) return 1
+            if (nxt >= w) {
+                lastWin = true
+                break
+            }
+            tray[nxt]++
+            size++
+            bonus += 40 + nxt * 4
+            if (nxt >= target) {
+                lastWin = true
+                break
+            }
             cur = nxt
         }
-        return if (s.size >= slots) -1 else 0
+        lastDead = !lastWin && size >= slots
+        return Node(tray, grid, size, bonus, n, v, n.depth + 1)
     }
 
-    private fun guaranteedMerge(s: St): Boolean {
-        for (u in 1 until MAXV) if (s.tray[u] == 2 && s.grid[u] > 0) return true
+    private fun guaranteedMerge(n: Node): Boolean {
+        for (u in 1 until w) if (n.tray[u] == 2 && n.grid[u] > 0) return true
         return false
     }
 
-    /** True if value v can ever reach 3 copies using tray + grid + lower cascades. */
-    private fun canComplete(s: St, v: Int): Boolean {
-        var carry = 0
-        for (i in 1..v) {
-            val total = s.tray[i] + s.grid[i] + carry
-            if (i == v) return total >= 3
-            carry = total / 3
-        }
-        return false
+    private fun distinctUnmerged(n: Node): Int {
+        var d = 0
+        for (u in 1 until w) if (n.tray[u] in 1..2) d++
+        return d
     }
 
-    private fun evaluate(s: St): Int {
-        var score = s.merges * 45 - s.size * 26
-
-        var prevSupply = 0
-        var distinctInTray = 0
-        var highestTile = 0
-        var gridTotal = 0
-
-        for (v in 1 until MAXV) {
-            val g = s.grid[v]
-            val t = s.tray[v]
-            gridTotal += g
-            if (g > 0 || t > 0) highestTile = v
-
-            val supply = g + if (v > 1) (s.tray[v - 1] + prevSupply) / 3 else 0
-            prevSupply = supply
-
-            if (t in 1..2) {
-                distinctInTray++
-                val need = 3 - t
-                if (supply >= need) {
-                    score += if (t == 2) 16 else -6
-                } else {
-                    score -= 120
-                }
+    private fun evaluate(n: Node): Int {
+        var score = n.bonus - n.size * 16
+        var prevTot = 0
+        var distinct = 0
+        var clusterPen = 0
+        for (v in 1 until w) {
+            val g = n.grid[v]
+            val c = n.tray[v]
+            val avail = g + prevTot / 3
+            val total = c + avail
+            prevTot = total
+            if (c in 1..2) {
+                distinct++
+                score += if (avail >= 3 - c) (if (c == 2) 14 else 5) else -60
             }
-
-            if (g >= 3) score += (g / 3) * 8
+            if (g > 0 && total >= 3) clusterPen += g * g
         }
-
-        if (distinctInTray >= 3) score -= (distinctInTray - 2) * 35
-        score += highestTile * 18 - gridTotal * 2
+        if (distinct >= 3) score -= 150 * (distinct - 2) else if (distinct == 2) score -= 12
+        score -= clusterPen / 4
         return score
     }
 
-    private fun dfs(s: St, depth: Int, ply: Int, target: Int): Int {
-        nodes++
-        pvLen[ply] = 0
-        if (depth == 0 || nodes > NODE_LIMIT) return evaluate(s)
+    private fun hashOf(n: Node): Long {
+        var h = -3750763034362895579L
+        for (v in 1 until w) {
+            h = (h xor n.tray[v].toLong()) * 1099511628211L
+            h = (h xor n.grid[v].toLong()) * 1099511628211L
+        }
+        return h
+    }
 
-        val vs = IntArray(MAXV)
-        val rs = IntArray(MAXV)
-        val ok = BooleanArray(MAXV)
-        val ch = arrayOfNulls<St>(MAXV)
+    /** 0 = children added, 1 = win found, 2 = no tiles left, 3 = every move is fatal. */
+    private fun expand(n: Node, target: Int, out: ArrayList<Node>): Int {
+        var prev = 0
+        for (v in 1 until w) {
+            tot[v] = n.tray[v] + n.grid[v] + prev / 3
+            prev = tot[v]
+        }
+        var anyInstant = false
+        var anyTile = false
+        for (v in 1 until w) {
+            if (n.grid[v] > 0) anyTile = true
+            if (n.tray[v] == 2 && n.grid[v] > 0) anyInstant = true
+        }
+        if (!anyTile) return 2
+
+        val kids = arrayOfNulls<Node>(w)
+        val lvls = IntArray(w)
         var cnt = 0
-        var anyAllowed = false
-
-        for (v in 1 until MAXV) {
-            if (s.grid[v] <= 0) continue
-            if (s.tray[v] == 0 && !canComplete(s, v)) continue
-
-            val c = s.copy()
-            val r = apply(c, v, target)
-            vs[cnt] = v
-            rs[cnt] = r
-            ch[cnt] = c
-            ok[cnt] = r == 1 || (r == 0 && (c.size < 5 || guaranteedMerge(c)))
-            if (ok[cnt]) anyAllowed = true
+        var minLvl = Int.MAX_VALUE
+        for (v in 1 until w) {
+            if (n.grid[v] <= 0) continue
+            val instant = n.tray[v] == 2
+            if (anyInstant && !instant) continue
+            nodeCount++
+            val child = step(n, v, target)
+            if (lastWin) {
+                winNode = child
+                return 1
+            }
+            if (lastDead) continue
+            var lvl = 0
+            if (!instant && tot[v] < 3) lvl += 4
+            if (child.size >= 5 && !guaranteedMerge(child)) lvl += 2
+            if (distinctUnmerged(child) >= 3) lvl += 1
+            kids[cnt] = child
+            lvls[cnt] = lvl
             cnt++
+            if (lvl < minLvl) minLvl = lvl
         }
+        if (cnt == 0) return 3
+        for (i in 0 until cnt) if (lvls[i] == minLvl) out.add(kids[i]!!)
+        return 0
+    }
 
-        if (cnt == 0) {
-            for (v in 1 until MAXV) {
-                if (s.grid[v] <= 0) continue
-                val c = s.copy()
-                val r = apply(c, v, target)
-                vs[cnt] = v
-                rs[cnt] = r
-                ch[cnt] = c
-                ok[cnt] = r >= 0
-                if (ok[cnt]) anyAllowed = true
-                cnt++
-            }
+    private fun planFrom(end: Node, rootGrid: IntArray, note: String): Plan? {
+        val moves = ArrayList<Int>()
+        var p: Node? = end
+        while (p != null && p.parent != null) {
+            moves.add(p.move)
+            p = p.parent
         }
-        if (cnt == 0) return evaluate(s)
-
-        var best = Int.MIN_VALUE
-        for (i in 0 until cnt) {
-            if (anyAllowed && !ok[i]) continue
-            val sc: Int
-            if (rs[i] == 1) {
-                pvLen[ply + 1] = 0
-                sc = BIG + depth * 100
-            } else if (rs[i] == -1) {
-                pvLen[ply + 1] = 0
-                sc = -BIG - depth * 100
-            } else {
-                sc = dfs(ch[i]!!, depth - 1, ply + 1, target)
-            }
-            if (sc > best) {
-                best = sc
-                pv[ply][0] = vs[i]
-                val len = pvLen[ply + 1]
-                for (k in 0 until len) pv[ply][k + 1] = pv[ply + 1][k]
-                pvLen[ply] = 1 + len
-            }
-        }
-        return best
+        if (moves.isEmpty()) return null
+        moves.reverse()
+        val first = moves[0]
+        var k = 1
+        while (k < moves.size && k < MAX_BATCH && moves[k] == first) k++
+        k = minOf(k, rootGrid[first])
+        if (k < 1) return null
+        return Plan(first, k, note)
     }
 
     /** trayVals: values currently in the tray (empties omitted). gridCounts[v] = tiles of value v. */
     fun solve(trayVals: IntArray, gridCounts: IntArray, target: Int): Plan? {
-        val tray = IntArray(MAXV)
+        val t0 = System.nanoTime()
+        var maxPresent = 0
+        for (v in trayVals) if (v > maxPresent) maxPresent = v
+        for (v in 1 until minOf(gridCounts.size, MAXV)) if (gridCounts[v] > 0 && v > maxPresent) maxPresent = v
+        w = minOf(MAXV, maxOf(maxPresent + 4, target + 2))
+
+        val tray = IntArray(w)
         var size = 0
         for (v in trayVals) {
-            if (v in 1 until MAXV) {
+            if (v in 1 until w) {
                 tray[v]++
                 size++
             }
         }
-        val grid = IntArray(MAXV)
-        for (v in 1 until MAXV) grid[v] = if (v < gridCounts.size) gridCounts[v] else 0
-        val s = St(tray, grid, size, 0)
+        val grid = IntArray(w)
+        for (v in 1 until w) grid[v] = if (v < gridCounts.size) gridCounts[v] else 0
 
+        val root = Node(tray, grid, size, 0, null, 0, 0)
+        nodeCount = 0
+        winNode = null
+
+        var frontier = ArrayList<Node>()
+        frontier.add(root)
+        var depth = 0
+        val kids = ArrayList<Node>()
+
+        while (depth < MAX_DEPTH) {
+            val next = ArrayList<Node>()
+            val seen = HashMap<Long, Int>()
+            for (n in frontier) {
+                kids.clear()
+                when (expand(n, target, kids)) {
+                    1 -> return planFrom(
+                        winNode!!, grid,
+                        "Deep beam: reaches target in ${winNode!!.depth} taps"
+                    )
+                    2 -> {
+                        // No tiles left on the grid: keep this state as it is.
+                        n.score = evaluate(n)
+                        next.add(n)
+                    }
+                    3 -> { /* every move from here is fatal: drop this branch */ }
+                    else -> for (k in kids) {
+                        k.score = evaluate(k)
+                        val key = hashOf(k)
+                        val idx = seen[key]
+                        if (idx == null) {
+                            seen[key] = next.size
+                            next.add(k)
+                        } else if (k.score > next[idx].score) {
+                            next[idx] = k
+                        }
+                    }
+                }
+            }
+            if (next.isEmpty()) break
+            next.sortByDescending { it.score }
+            frontier = if (next.size > BEAM) ArrayList(next.subList(0, BEAM)) else next
+            depth++
+            if (System.nanoTime() - t0 > BUDGET_NS && depth >= 2) break
+        }
+
+        var best: Node? = null
+        for (n in frontier) if (best == null || n.score > best.score) best = n
+        if (best != null && best.parent != null) {
+            val ms = (System.nanoTime() - t0) / 1_000_000
+            return planFrom(
+                best, grid,
+                "Beam d=$depth sc=${best.score} n=$nodeCount ${ms}ms"
+            )
+        }
+
+        // Every possible first move is fatal (or none exists): make the least bad move.
         var bestV = -1
-        var bestKey = Long.MIN_VALUE
-        for (v in 1 until MAXV) {
-            if (s.tray[v] != 2 || s.grid[v] <= 0) continue
-            val c = s.copy()
-            val r = apply(c, v, target)
-            if (r == 1) return Plan(v, 1, "Merge reaches target")
-            val freed = (s.size + 1) - c.size
-            nodes = 0
-            val look = if (r == -1) -BIG else dfs(c, DEPTH - 1, 0, target)
-            val key = freed * 250_000L + look
+        var bestKey = -1
+        for (v in 1 until w) {
+            if (grid[v] <= 0) continue
+            val key = tray[v] * 10 + grid[v]
             if (key > bestKey) {
                 bestKey = key
                 bestV = v
             }
         }
-        if (bestV > 0) return Plan(bestV, 1, "Instant chain merge")
-
-        nodes = 0
-        val sc = dfs(s, DEPTH, 0, target)
-        if (pvLen[0] == 0) return null
-        val first = pv[0][0]
-        var k = 1
-        while (k < pvLen[0] && k < 6 && pv[0][k] == first) k++
-        k = minOf(k, s.grid[first])
-        if (k < 1) return null
-        return Plan(first, k, "Pro Lookahead ($sc)")
+        return if (bestV > 0) Plan(bestV, 1, "Forced move") else null
     }
 }
